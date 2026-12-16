@@ -1,0 +1,10 @@
+.program midi_tx
+.side_set 1 opt
+; Normal UART logic; GPIO output override inverts the physical pin.
+.wrap_target
+    pull block side 1 [7]
+    set x, 7 side 0 [7]
+bitloop:
+    out pins, 1
+    jmp x-- bitloop [6]
+.wrap
