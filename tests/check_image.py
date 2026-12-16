@@ -30,25 +30,26 @@ def descriptor(name):
 
 
 device = descriptor("device")
-assert device == bytes.fromhex("12 01 00 02 ef 02 01 40 fe ca 66 40 10 01 01 02 00 01")
+assert device == bytes.fromhex("12 01 00 02 ef 02 01 40 fe ca 66 40 13 01 01 02 09 01")
 cfg = descriptor("config")
-assert len(cfg) == int.from_bytes(cfg[2:4], "little") == 435
-assert cfg[4:9] == bytes([12, 1, 0, 128, 50])
-pos = 9
-for p in range(6):
-    ac, ms, label = 2*p, 2*p+1, 3+p
-    for expected in (
-        [8, 11, ac, 2, 1, 1, 0, label],
-        [9, 4, ac, 0, 0, 1, 1, 0, label],
-        [9, 36, 1, 0, 1, 9, 0, 1, ms],
-        [9, 4, ms, 0, 1, 1, 3, 0, label],
-        [7, 36, 1, 0, 1, 36, 0],
-        [6, 36, 2, 1, 1, label],
-        [9, 36, 3, 2, 2, 1, 1, 1, label],
-        [9, 5, p+1, 2, 64, 0, 0, 0, 0],
-        [5, 37, 1, 1, 1],
-    ):
-        assert cfg[pos:pos+len(expected)] == bytes(expected), (p, pos)
-        pos += len(expected)
+assert len(cfg) == int.from_bytes(cfg[2:4], "little") == 225
+expected = [
+    [9, 2, 225, 0, 2, 1, 0, 128, 50],
+    [8, 11, 0, 2, 1, 1, 0, 2],
+    [9, 4, 0, 0, 0, 1, 1, 0, 2],
+    [9, 36, 1, 0, 1, 9, 0, 1, 1],
+    [9, 4, 1, 0, 6, 1, 3, 0, 2],
+    [7, 36, 1, 0, 1, 181, 0],
+]
+for i in range(6):
+    expected.extend([[6, 36, 2, 1, 2*i+1, 3+i],
+                     [9, 36, 3, 2, 2*i+2, 1, 2*i+1, 1, 3+i]])
+for i in range(6):
+    expected.extend([[9, 5, i+1, 2, 64, 0, 0, 0, 0],
+                     [5, 37, 1, 1, 2*i+1]])
+pos = 0
+for desc in expected:
+    assert cfg[pos:pos+len(desc)] == bytes(desc), (pos, desc)
+    pos += len(desc)
 assert pos == len(cfg)
-print(f"PASS: {len(binary)} BIN bytes in UF2, 6 IADs, 12 interfaces, 6 OUT-only EPs")
+print(f"PASS: {len(binary)} BIN bytes in UF2, {cfg[4]} interfaces, 6 OUT-only EPs")

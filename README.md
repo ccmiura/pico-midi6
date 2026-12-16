@@ -1,5 +1,5 @@
 # Pico MIDI 6 OUT v2
-Raspberry Pi Pico（RP2040）/ Pico SDK 2.2.0 / TinyUSB 0.18.0 / USB-MIDI 1.0。USBバスパワーのDIN MIDI OUT専用試作機。v1.1.0候補はビルド・ホスト模擬試験済み。Windows 11と実機は未検証です。
+Raspberry Pi Pico（RP2040）/ Pico SDK 2.2.0 / TinyUSB 0.18.0 / USB-MIDI 1.0。USBバスパワーのDIN MIDI OUT専用試作機。v1.1.0候補はビルド・ホスト模擬試験済み。Windows 11でUSB列挙とWinMM名を確認しました。実際のDIN出力は未検証です。
 
 ## 配線
 | OUT | GPIO | Pico物理ピン | HCT04入力 | HCT04出力 |
@@ -25,13 +25,13 @@ PC → Bulk OUT → TinyUSB MIDI RX FIFO → リング → PIO TX → GPIO → 7
 | DIN OUT | TinyUSB番号 | AudioControl / MIDIStreaming IF | Bulk OUT | GPIO | PIO / SM |
 |---|---|---|---|---|---|
 |1|0|0 / 1|0x01|GP0|0 / 0|
-|2|1|2 / 3|0x02|GP1|0 / 1|
-|3|2|4 / 5|0x03|GP2|0 / 2|
-|4|3|6 / 7|0x04|GP3|0 / 3|
-|5|4|8 / 9|0x05|GP4|1 / 0|
-|6|5|10 / 11|0x06|GP5|1 / 1|
+|2|1|0 / 1|0x02|GP1|0 / 1|
+|3|2|0 / 1|0x03|GP2|0 / 2|
+|4|3|0 / 1|0x04|GP3|0 / 3|
+|5|4|0 / 1|0x05|GP4|1 / 0|
+|6|5|0 / 1|0x06|GP5|1 / 1|
 
-各ペアをIADでまとめ、各EPでCable Number 0だけを使用します。EP0は制御用です。ホスト向けのMIDI INはありません。PIOのSMは従来どおり各バンクの空き順に確保します。
+AudioControl IF 0とMIDIStreaming IF 1を1個のIADでまとめ、PCには6出力を持つ1台の機器として通知します。MIDIStreaming IF 1には独立した6本のBulk OUTがあり、各EPでCable Number 0だけを使用します。EP0は制御用です。ホスト向けのMIDI INはありません。PIOのSMは従来どおり各バンクの空き順に確保します。
 
 1周ごとに開始ポートを交代し、各ポートで最大8イベント受信、最大8バイト送信します。リングは従来の1,024枠（有効1,023バイト）です。空きが3バイト未満ならそのポートのイベントをFIFOに残します。FIFOの空きが64バイト未満になるとTinyUSBがそのEPの次の受信準備を保留し、ホストの再試行を待ちます。
 
@@ -53,6 +53,32 @@ cmake --build build -j4
 1. 音源を外し、BOOTSELを押しながらUSB接続します。WindowsのRPI-RP2へ `build/pico_midi6.uf2` をコピーし、自動再起動を待ちます。
 2. デバイスマネージャーで標準ドライバーの認識状態を確認し、MIDIアプリを開き直して出力を6つ確認します。表示名・番号・順序は以前と変わる可能性があります。
 3. 最初は1出力だけを計測器に接続し、各ポートの識別列とDINの対応を記録します。DAWの出力を再割り当てしてください。詳細は[Windows 11実機確認手順](USB_MIDI_TESTS.md#実機確認手順)を参照してください。
+
+### USB端子を移すとき
+
+bcdDevice `0x0112` から、Picoのフラッシュ固有IDを16桁のUSBシリアル番号として通知します。同じPicoを別のUSB端子に接続したときの識別に使います。更新直後は新しい機器として認識される可能性があるので、DAWの割り当てを確認してください。Windows 11 Home 26H2で書き込み後にシリアル番号と6つの出力を確認しました。端子変更後の設定保持は未確認です。
+
+### Windowsでの出力の見分け方
+
+bcdDevice `0x0113` をWindows 11 Home 26H2に接続し、Windowsの設定変更や追加ツールのインストールなしで、32ビットWinMMから次の6つの異なる名前を取得しました。デバイスマネージャーでは1つのオーディオ機能として列挙されます。
+
+| 出力（設計上） | WinMMの表示名 |
+|---|---|
+| OUT 1 | `Pico MIDI 6 OUT` |
+| OUT 2 | `MIDIOUT2 (Pico MIDI 6 OUT)` |
+| OUT 3 | `MIDIOUT3 (Pico MIDI 6 OUT)` |
+| OUT 4 | `MIDIOUT4 (Pico MIDI 6 OUT)` |
+| OUT 5 | `MIDIOUT5 (Pico MIDI 6 OUT)` |
+| OUT 6 | `MIDIOUT6 (Pico MIDI 6 OUT)` |
+
+最初の出力には番号の接頭辞が付きません。製品名中の「6」は総出力数です。TMIDI Playerを起動し直し、MIDI設定でポートA～Fに割り当てる出力を選び直してください。表示名や順番は環境に依存します。今回の確認対象はWinMMの列挙までで、アプリの画面とDIN実出力の対応は未確認です。
+
+Windows PowerShellでWinMMの表示名を調べるには、リポジトリ直下から次のどちらかを実行します。MIDIデータは送信しません。6出力ともUSBの機能番号は `MI_00` です。この番号からDIN番号を判定することはできません。
+
+```powershell
+.\tools\list_midi_out.ps1 | Format-Table WinMM, PicoUSB, ANSI, Unicode -AutoSize
+py -3 .\tools\list_midi_out.py
+```
 
 ## 確認
 

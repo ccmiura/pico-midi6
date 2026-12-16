@@ -6,7 +6,8 @@ Pico MIDI 6 OUT now gives each DIN output its own USB-MIDI receive path. When a 
 
 ## New Features
 
-- Six USB-MIDI 1.0 functions, each with a dedicated 64-byte Bulk OUT endpoint and a 256-byte receive FIFO.
+- A stable USB serial number derived from the board’s flash ID helps the host identify the same Pico across USB connections.
+- One USB-MIDI 1.0 function with six independent 64-byte Bulk OUT endpoints, each with a dedicated 256-byte receive FIFO.
 - One virtual cable per endpoint, mapped directly to one physical MIDI OUT. No USB MIDI input ports are advertised.
 
 ## Improvements
@@ -34,10 +35,11 @@ The original USB-powered Raspberry Pi Pico (RP2040), GPIO 0–5, 74HCT04 inverte
 
 The firmware built with Pico SDK 2.2.0 and TinyUSB 0.18.0. Native tests using the TinyUSB MIDI class and simulated USB and PIO hardware matched all 872,209 expected output bytes in the forwarding and load tests. Tests covered simultaneous 64 KiB SysEx transfers, each output stalled in turn, and separate reset and reconnect scenarios. The linked descriptors and UF2 payload were also checked.
 
-Windows 11 enumeration, physical DIN output, timing and sound module behavior remain unverified. See [the test report](USB_MIDI_TESTS.md) for scope and procedures.
+Windows 11 Home 26H2 enumerated six distinct 32-bit WinMM output names without Windows configuration changes. Physical DIN output, timing and sound module behavior remain unverified. See [the test report](USB_MIDI_TESTS.md) for scope and procedures.
 
 ## Known Limitations
 
+- On the tested PC, output 1 appears as `Pico MIDI 6 OUT`. Outputs 2–6 carry prefixes such as `MIDIOUT2`. Exact names and order may vary across systems.
 - Each DIN output sends up to 3,125 bytes per second. Later events on that output wait behind earlier data. A 64 KiB SysEx takes at least 20.97 seconds.
 - USB bandwidth, host scheduling and CPU time are shared. A sending application may serialize traffic. Timing isolation and jitter bounds are not guaranteed.
 - A reset can interrupt SysEx or discard a pending Note Off. A byte already being transmitted may finish. The firmware sends no automatic reset messages.

@@ -4,10 +4,11 @@
 #include <stdio.h>
 #include <string.h>
 #include "tusb.h"
-#include "device/usbd_pvt.h"
+#include "pico/unique_id.h"
+#include "device/dcd.h"
 #define PORTS 6
 
-static bool mounted;
+static bool status_stage;
 static struct {
     uint8_t *armed;
     uint8_t input[120000], expected[90000], fifo[8];
@@ -15,21 +16,29 @@ static struct {
 } port[PORTS];
 static unsigned events, checked;
 
-bool tud_mounted(void) { return mounted; }
-bool usbd_edpt_open(uint8_t r, const tusb_desc_endpoint_t *ep) {
+bool dcd_init(uint8_t r, const tusb_rhport_init_t *init) {
+    return r == 0 && init->role == TUSB_ROLE_DEVICE;
+}
+void dcd_int_enable(uint8_t r) { (void)r; }
+void dcd_int_disable(uint8_t r) { (void)r; }
+void dcd_set_address(uint8_t r, uint8_t addr) { (void)r; (void)addr; }
+void dcd_sof_enable(uint8_t r, bool enable) { (void)r; (void)enable; }
+void dcd_edpt_close_all(uint8_t r) { (void)r; }
+void dcd_edpt_stall(uint8_t r, uint8_t ep) { (void)r; (void)ep; assert(0); }
+void dcd_edpt_clear_stall(uint8_t r, uint8_t ep) { (void)r; (void)ep; }
+void dcd_remote_wakeup(uint8_t r) { (void)r; }
+bool dcd_edpt_open(uint8_t r, const tusb_desc_endpoint_t *ep) {
     assert(!r && ep->bEndpointAddress >= 1 && ep->bEndpointAddress <= PORTS);
     assert(ep->bmAttributes.xfer == TUSB_XFER_BULK && ep->wMaxPacketSize == 64);
     return true;
 }
-bool usbd_edpt_claim(uint8_t r, uint8_t ep) {
-    assert(!r && ep >= 1 && ep <= PORTS);
-    return !port[ep-1].armed;
-}
-bool usbd_edpt_release(uint8_t r, uint8_t ep) {
-    return usbd_edpt_claim(r, ep);
-}
-bool usbd_edpt_xfer(uint8_t r, uint8_t ep, uint8_t *buf, uint16_t size) {
-    assert(usbd_edpt_claim(r, ep) && size == 64);
+bool dcd_edpt_xfer(uint8_t r, uint8_t ep, uint8_t *buf, uint16_t size) {
+    assert(!r);
+    if (ep == 0x80 && size == 0) {
+        status_stage = true;
+        return true;
+    }
+    assert(ep >= 1 && ep <= PORTS && size == 64 && !port[ep-1].armed);
     port[ep-1].armed = buf;
     return true;
 }
@@ -43,18 +52,16 @@ static void tx_clear(unsigned p) { port[p].depth = 0; }
 #include "midi_router.h"
 
 static void configure(void) {
-    const uint8_t *cfg = tud_descriptor_configuration_cb(0);
-    unsigned end = cfg[2] + 256u * cfg[3], pos = 9;
-    for (unsigned p = 0; p < PORTS; ++p) {
-        assert(cfg[pos] == 8 && cfg[pos+1] == 11 && cfg[pos+2] == 2*p);
-        pos += 8;
-        unsigned len = midid_open(0, (const tusb_desc_interface_t *)(cfg+pos), end-pos);
-        assert(len == 63 && port[p].armed);
-        pos += len;
-    }
-    assert(pos == end);
-    mounted = true;
-    tud_mount_cb();
+    // Exercise TinyUSB's real SET_CONFIGURATION, driver selection and EP bindings.
+    const uint8_t setup[] = {0, TUSB_REQ_SET_CONFIGURATION, 1,0, 0,0, 0,0};
+    status_stage = false;
+    dcd_event_bus_reset(0, TUSB_SPEED_FULL, false);
+    dcd_event_setup_received(0, setup, false);
+    tud_task();
+    assert(status_stage && tud_mounted());
+    dcd_event_xfer_complete(0, 0x80, 0, XFER_RESULT_SUCCESS, false);
+    tud_task();
+    for (unsigned p = 0; p < PORTS; ++p) assert(port[p].armed);
 }
 
 static void event(unsigned p, uint8_t cin, const uint8_t *data, unsigned n) {
@@ -102,8 +109,9 @@ static void tick(int frozen) {
         memcpy(port[p].armed, port[p].input+port[p].sent, n);
         port[p].sent += n;
         port[p].armed = NULL;
-        assert(midid_xfer_cb(0, p+1, XFER_RESULT_SUCCESS, n));
+        dcd_event_xfer_complete(0, p+1, n, XFER_RESULT_SUCCESS, false);
     }
+    tud_task();
     service_midi();
 }
 
@@ -156,8 +164,38 @@ static void saturate(unsigned p) {
     assert(((tail[p]-head[p]-1u)&QMASK) == 0);
 }
 
+static const char *mock_id;
+
+void pico_get_unique_board_id_string(char *id_out, unsigned len) {
+    assert(len == 17);
+    memcpy(id_out, mock_id, len);
+}
+
+static void check_serial(const char *id) {
+    mock_id = id;
+    const uint8_t *device = tud_descriptor_device_cb();
+    assert(device[16] == 9);
+    const uint16_t *str = tud_descriptor_string_cb(device[16], 0x0409);
+    assert(str && str[0] == 0x0322);
+    for (unsigned i = 0; i < 16; ++i) assert(str[i+1] == (uint16_t)id[i]);
+}
+
 int main(void) {
-    midid_init();
+    check_serial("00123456789ABCDE");
+    for (unsigned p = 0; p < PORTS; ++p) {
+        char name[] = "Pico MIDI OUT 1";
+        name[sizeof name - 2] += p;
+        const uint16_t *str = tud_descriptor_string_cb(3+p, 0x0409);
+        assert(str && str[0] == (0x0300 | (2 * sizeof name)));
+        for (unsigned i = 0; i < sizeof name - 1; ++i)
+            assert(str[i+1] == (uint16_t)name[i]);
+    }
+    puts("PASS: Pico MIDI OUT 1 through 6 (USB strings)");
+    check_serial("00123456789ABCDE");
+    check_serial("FEDCBA9876543210");
+    assert(!tud_descriptor_string_cb(10, 0x0409));
+    puts("PASS: stable 16-digit USB serial, two mock board IDs");
+    assert(tud_init(0));
     configure();
     for (unsigned p = 0; p < PORTS; ++p) basic(p);
     drain();
@@ -184,10 +222,14 @@ int main(void) {
     printf("PASS: %u events, %u DIN bytes, all six blocked-port rotations\n",events,checked);
     for (unsigned mode = 0; mode < 3; ++mode) {
         saturate(mode);
-        midid_reset(0);
-        mounted = false;
-        if (mode == 0) service_midi(); // BUS_RESET
-        if (mode == 1) tud_umount_cb(); // disconnect
+        if (mode == 0) {
+            dcd_event_bus_reset(0, TUSB_SPEED_FULL, false);
+            tud_task();
+            service_midi();
+        } else if (mode == 1) {
+            dcd_event_bus_signal(0, DCD_EVENT_UNPLUGGED, false);
+            tud_task();
+        }
         // mode 2: reconfigure before next service_midi()
         for (unsigned p = 0; p < PORTS; ++p) port[p].armed = NULL;
         configure();
