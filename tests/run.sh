@@ -8,4 +8,6 @@ cc -ffunction-sections -Wl,--gc-sections -std=c11 -O2 -Wall -Wextra -Werror -I. 
     "$tiny/tusb.c" "$tiny/device/usbd.c" "$tiny/device/usbd_control.c" \
     "$tiny/common/tusb_fifo.c" -o build/router-test
 build/router-test
+cc -std=c11 -O2 -Wall -Wextra -Werror -Itests/mock -I. tests/oled.c -o build/oled-test
+build/oled-test
 python3 tests/check_image.py

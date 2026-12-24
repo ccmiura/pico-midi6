@@ -6,6 +6,7 @@
 #include "hardware/gpio.h"
 #include "tusb.h"
 #include "midi_tx.pio.h"
+#include "oled.h"
 #define PORTS 6
 _Static_assert(CFG_TUD_MIDI == PORTS, "one MIDI instance per DIN output");
 static const uint pins[PORTS] = {0, 1, 2, 3, 4, 5};
@@ -16,6 +17,7 @@ static inline bool tx_full(unsigned p) {
 }
 static inline void tx_put(unsigned p, uint8_t byte) {
     pio_sm_put(pios[p], sms[p], byte);
+    oled_tx_event(p);
 }
 static inline void tx_clear(unsigned p) {
     pio_sm_clear_fifos(pios[p], sms[p]);
@@ -44,9 +46,11 @@ static void init_tx(void) {
 }
 int main(void) {
     init_tx();
+    oled_init();
     tusb_init();
     while (true) {
         tud_task();
         service_midi();
+        oled_task();
     }
 }
