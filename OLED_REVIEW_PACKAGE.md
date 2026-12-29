@@ -19,7 +19,8 @@
 
 - 初期化でページアドレッシングモード`0x20, 0x02`を設定します。更新では`0xB0 + page`でページ、下位/上位カラムコマンドでカラムを指定します。制御バイトはコマンド列に`0x80`、データ列に`0x40`を使用します。
 - 起動後100ms待ってから初期化コマンドを書き、全バイト書き込み成功をACK確認として扱います。失敗時は10ms後に1回だけ再試行し、再失敗ならOLEDを無効にします。
-- 稼働中のI2C転送失敗時もOLEDを無効化し、以後の`oled_task()`と送信イベント処理はI2Cを呼びません。USB MIDI/PIO送信は継続します。
+- 稼働中は連続失敗数を管理し、成功で0へ戻します。1～2回の失敗ではページdirty状態とチャンク位置を保ち、次の`oled_task()`で1回だけ再試行します。失敗チャンクは`displayed[]`へ反映しません。
+- 連続3回失敗した場合だけOLEDを無効化します。失敗ページのdirty bitは残しますが、無効化後は`oled_task()`が即時returnし、I2Cを呼びません。USB MIDI/PIO送信は継続します。
 - I2C既定値は100kHzです。内部プルアップは弱いため、モジュールの抵抗有無を確認し、未実装なら配線条件に合う外付け抵抗を使う旨をREADMEに追記しました。400kHzへ変更できるマクロも維持しています。
 
 ### MIDI処理とブロッキング
@@ -40,6 +41,7 @@
 
 - `./tests/run.sh`: 成功。既存routerテスト、OLED模擬テスト、UF2イメージ検査が通過。
 - OLED模擬テストではタイトル字形・中央幅、初期画面、上段番号の全ページdirty化、転送中の別ポートイベント、転送済み領域があるページの再変更、各ポートの点灯/期限切れ、OLED不在時の初期化再試行、稼働中I2Cエラー後の通信停止を確認。
+- 追加確認では単発失敗後の次ループ再送、ページ途中の失敗と表示期限切れが重なるケース、連続2回失敗後の復帰、成功によるカウンタリセット、連続3回失敗時だけのOLED無効化、失敗時に`displayed[]`が変わらないことを確認。
 - `cmake --build build -j4`: 成功。
 - `git diff --check`: 成功。
 
@@ -96,6 +98,7 @@ void oled_task(void);
 #define ACTIVE_US 150000u
 #define CHUNK_SIZE 8u
 #define INIT_TIMEOUT_US 4000u
+#define MAX_CONSECUTIVE_TRANSFER_FAILURES 3u
 #if OLED_I2C_BAUDRATE <= 100000u
 #define TRANSFER_TIMEOUT_US 2000u
 #else
@@ -108,6 +111,7 @@ static absolute_time_t active_until[6];
 static bool active[6];
 static bool shown[6];
 static bool oled_ready;
+static uint8_t consecutive_transfer_failures;
 static uint8_t dirty_pages;
 static bool page_transfer_active;
 static uint8_t flush_page;
@@ -192,6 +196,12 @@ static void draw_static(void) {
 }
 
 void oled_init(void) {
+    oled_ready = false;
+    consecutive_transfer_failures = 0;
+    page_transfer_active = false;
+    flush_page = 0;
+    flush_col = 0;
+    dirty_pages = 0;
     i2c_init(OLED_I2C_PORT, OLED_I2C_BAUDRATE);
     gpio_set_function(OLED_SDA_PIN, GPIO_FUNC_I2C);
     gpio_set_function(OLED_SCL_PIN, GPIO_FUNC_I2C);
@@ -277,12 +287,14 @@ void oled_task(void) {
     packet[6] = 0x40; // data stream
     memcpy(&packet[7], &frame[flush_page * WIDTH + flush_col], count);
     if (!write_bytes(packet, count + 7u, TRANSFER_TIMEOUT_US)) {
-        oled_ready = false;
-        page_transfer_active = false;
-        dirty_pages = 0;
+        if (consecutive_transfer_failures < MAX_CONSECUTIVE_TRANSFER_FAILURES)
+            ++consecutive_transfer_failures;
+        if (consecutive_transfer_failures >= MAX_CONSECUTIVE_TRANSFER_FAILURES)
+            oled_ready = false;
         return;
     }
 
+    consecutive_transfer_failures = 0;
     memcpy(&displayed[flush_page * WIDTH + flush_col], &packet[7], count);
     flush_col = (uint8_t)(flush_col + count);
     if (flush_col >= WIDTH) {
@@ -400,6 +412,7 @@ pico_add_extra_outputs(pico_midi6)
 i2c_inst_t mock_i2c0 = {0};
 static uint64_t clock_us;
 static bool bus_fails;
+static unsigned failures_remaining;
 static unsigned writes;
 static unsigned init_baud;
 static uint8_t sim_display[8][128];
@@ -441,6 +454,10 @@ int i2c_write_timeout_us(i2c_inst_t *i2c, uint8_t address,
     assert(timeout_us > 0);
     ++writes;
     if (bus_fails) return -1;
+    if (failures_remaining) {
+        --failures_remaining;
+        return -1;
+    }
 
     if (length > 1 && data[0] == 0x00) {
         for (size_t i = 1; i + 1 < length; ++i) {
@@ -531,6 +548,26 @@ int main(void) {
         assert_display_matches_frame();
     }
 
+    // A mid-page failure keeps the page dirty; expiration changes already sent bytes.
+    oled_tx_event(0);
+    oled_task();
+    oled_task();
+    oled_task();
+    assert(page_transfer_active && flush_page == 3 && flush_col == 24);
+    clock_us += 150001u;
+    uint8_t mid_page_displayed[FRAME_SIZE];
+    memcpy(mid_page_displayed, displayed, sizeof(displayed));
+    failures_remaining = 1;
+    oled_task();
+    assert(oled_ready && consecutive_transfer_failures == 1);
+    assert(page_transfer_active && flush_page == 3 && flush_col == 24);
+    assert(dirty_pages & (1u << 3));
+    assert(memcmp(displayed, mid_page_displayed, sizeof(displayed)) == 0);
+    oled_task();
+    assert(oled_ready && consecutive_transfer_failures == 0);
+    drain_updates();
+    assert_display_matches_frame();
+
     // Missing OLED: init retries once, then task and TX events perform no I2C.
     bus_fails = true;
     unsigned before = writes;
@@ -542,13 +579,55 @@ int main(void) {
     oled_task();
     assert(writes == before);
 
-    // Runtime I2C fault disables further traffic.
+    // A single runtime failure preserves the page and retries on the next task.
     bus_fails = false;
     oled_init();
     assert(oled_ready);
-    bus_fails = true;
+    drain_updates();
+    oled_tx_event(0);
+    refresh_status();
+    uint8_t displayed_before[FRAME_SIZE];
+    memcpy(displayed_before, displayed, sizeof(displayed));
+    uint8_t dirty_before = dirty_pages;
+    failures_remaining = 1;
     oled_task();
-    assert(!oled_ready);
+    assert(oled_ready && consecutive_transfer_failures == 1);
+    assert(dirty_pages == dirty_before);
+    assert(page_transfer_active && (dirty_pages & (1u << flush_page)));
+    uint8_t page_before = flush_page;
+    uint8_t col_before = flush_col;
+    assert(memcmp(displayed, displayed_before, sizeof(displayed)) == 0);
+    oled_task();
+    assert(oled_ready && consecutive_transfer_failures == 0);
+    assert(flush_page == page_before && flush_col == col_before + CHUNK_SIZE);
+    drain_updates();
+    assert_display_matches_frame();
+
+    // Two consecutive failures remain recoverable; the following success resets.
+    oled_tx_event(1);
+    refresh_status();
+    failures_remaining = 2;
+    oled_task();
+    oled_task();
+    assert(oled_ready && consecutive_transfer_failures == 2);
+    assert(dirty_pages != 0);
+    oled_task();
+    assert(oled_ready && consecutive_transfer_failures == 0);
+    drain_updates();
+    assert_display_matches_frame();
+
+    // Only three consecutive failures disable OLED, without clearing dirty state.
+    oled_tx_event(2);
+    refresh_status();
+    dirty_before = dirty_pages;
+    failures_remaining = 3;
+    oled_task();
+    assert(oled_ready && consecutive_transfer_failures == 1);
+    oled_task();
+    assert(oled_ready && consecutive_transfer_failures == 2);
+    oled_task();
+    assert(!oled_ready && consecutive_transfer_failures == 3);
+    assert(dirty_pages == dirty_before);
     before = writes;
     oled_task();
     assert(writes == before);

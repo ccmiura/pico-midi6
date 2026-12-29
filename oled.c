@@ -9,9 +9,10 @@
 #define HEIGHT 64u
 #define PAGES (HEIGHT / 8u)
 #define FRAME_SIZE (WIDTH * PAGES)
-#define ACTIVE_US 150000u
+#define ACTIVE_US 500000u
 #define CHUNK_SIZE 8u
 #define INIT_TIMEOUT_US 4000u
+#define MAX_CONSECUTIVE_TRANSFER_FAILURES 3u
 #if OLED_I2C_BAUDRATE <= 100000u
 #define TRANSFER_TIMEOUT_US 2000u
 #else
@@ -24,6 +25,7 @@ static absolute_time_t active_until[6];
 static bool active[6];
 static bool shown[6];
 static bool oled_ready;
+static uint8_t consecutive_transfer_failures;
 static uint8_t dirty_pages;
 static bool page_transfer_active;
 static uint8_t flush_page;
@@ -44,13 +46,13 @@ static void pixel(unsigned x, unsigned y, bool on) {
 
 // 5x7 glyphs, with a one-pixel inter-character gap.
 static const uint8_t font[][5] = {
-    ['6' - 32] = {0x3e,0x51,0x49,0x45,0x3e},
+    ['6' - 32] = {0x3e,0x49,0x49,0x49,0x32},
     ['D' - 32] = {0x7f,0x41,0x41,0x22,0x1c},
     ['I' - 32] = {0x00,0x41,0x7f,0x41,0x00},
     ['M' - 32] = {0x7f,0x02,0x0c,0x02,0x7f},
     ['P' - 32] = {0x7f,0x09,0x09,0x09,0x06},
     ['c' - 32] = {0x0c,0x12,0x12,0x12,0x00},
-    ['i' - 32] = {0x00,0x12,0x5f,0x02,0x00},
+    ['i' - 32] = {0x00,0x00,0x7d,0x00,0x00},
     ['o' - 32] = {0x0c,0x12,0x12,0x12,0x0c},
     ['1' - 32] = {0x00,0x42,0x7f,0x40,0x00},
     ['2' - 32] = {0x62,0x51,0x49,0x49,0x46},
@@ -108,6 +110,12 @@ static void draw_static(void) {
 }
 
 void oled_init(void) {
+    oled_ready = false;
+    consecutive_transfer_failures = 0;
+    page_transfer_active = false;
+    flush_page = 0;
+    flush_col = 0;
+    dirty_pages = 0;
     i2c_init(OLED_I2C_PORT, OLED_I2C_BAUDRATE);
     gpio_set_function(OLED_SDA_PIN, GPIO_FUNC_I2C);
     gpio_set_function(OLED_SCL_PIN, GPIO_FUNC_I2C);
@@ -153,11 +161,13 @@ static void refresh_status(void) {
         unsigned y = 31u + (p / 3u) * 18u;
         const unsigned glyph_width = 10u;
         const unsigned glyph_height = 14u;
-        for (unsigned yy = 0; yy < glyph_height; ++yy)
-            for (unsigned xx = 0; xx < glyph_width; ++xx)
-                pixel(x + xx, y + yy, now);
+        const unsigned background_margin = 1u;
+        for (unsigned yy = 0; yy < glyph_height + 2u * background_margin; ++yy)
+            for (unsigned xx = 0; xx < glyph_width + 2u * background_margin; ++xx)
+                pixel(x - background_margin + xx, y - background_margin + yy, now);
         draw_char(x, y, (char)('1' + p), now, 2);
-        mark_rect_pages(y, glyph_height);
+        mark_rect_pages(y - background_margin,
+                        glyph_height + 2u * background_margin);
     }
 }
 
@@ -193,12 +203,14 @@ void oled_task(void) {
     packet[6] = 0x40; // data stream
     memcpy(&packet[7], &frame[flush_page * WIDTH + flush_col], count);
     if (!write_bytes(packet, count + 7u, TRANSFER_TIMEOUT_US)) {
-        oled_ready = false;
-        page_transfer_active = false;
-        dirty_pages = 0;
+        if (consecutive_transfer_failures < MAX_CONSECUTIVE_TRANSFER_FAILURES)
+            ++consecutive_transfer_failures;
+        if (consecutive_transfer_failures >= MAX_CONSECUTIVE_TRANSFER_FAILURES)
+            oled_ready = false;
         return;
     }
 
+    consecutive_transfer_failures = 0;
     memcpy(&displayed[flush_page * WIDTH + flush_col], &packet[7], count);
     flush_col = (uint8_t)(flush_col + count);
     if (flush_col >= WIDTH) {

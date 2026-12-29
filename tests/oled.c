@@ -10,6 +10,7 @@
 i2c_inst_t mock_i2c0 = {0};
 static uint64_t clock_us;
 static bool bus_fails;
+static unsigned failures_remaining;
 static unsigned writes;
 static unsigned init_baud;
 static uint8_t sim_display[8][128];
@@ -51,6 +52,10 @@ int i2c_write_timeout_us(i2c_inst_t *i2c, uint8_t address,
     assert(timeout_us > 0);
     ++writes;
     if (bus_fails) return -1;
+    if (failures_remaining) {
+        --failures_remaining;
+        return -1;
+    }
 
     if (length > 1 && data[0] == 0x00) {
         for (size_t i = 1; i + 1 < length; ++i) {
@@ -107,7 +112,7 @@ int main(void) {
     drain_updates();
     assert_display_matches_frame();
 
-    clock_us += 150001u;
+    clock_us += 500001u;
     drain_updates();
     assert_display_matches_frame();
 
@@ -117,7 +122,7 @@ int main(void) {
     oled_tx_event(4);
     drain_updates();
     assert_display_matches_frame();
-    clock_us += 150001u;
+    clock_us += 500001u;
     drain_updates();
     assert_display_matches_frame();
 
@@ -126,7 +131,7 @@ int main(void) {
     oled_task();
     oled_task();
     oled_task();
-    clock_us += 150001u;
+    clock_us += 500001u;
     drain_updates();
     assert_display_matches_frame();
     assert(!active[0]);
@@ -136,10 +141,30 @@ int main(void) {
         oled_tx_event(p);
         drain_updates();
         assert_display_matches_frame();
-        clock_us += 150001u;
+        clock_us += 500001u;
         drain_updates();
         assert_display_matches_frame();
     }
+
+    // A mid-page failure keeps the page dirty; expiration changes already sent bytes.
+    oled_tx_event(0);
+    oled_task();
+    oled_task();
+    oled_task();
+    assert(page_transfer_active && flush_page == 3 && flush_col == 24);
+    clock_us += 500001u;
+    uint8_t mid_page_displayed[FRAME_SIZE];
+    memcpy(mid_page_displayed, displayed, sizeof(displayed));
+    failures_remaining = 1;
+    oled_task();
+    assert(oled_ready && consecutive_transfer_failures == 1);
+    assert(page_transfer_active && flush_page == 3 && flush_col == 24);
+    assert(dirty_pages & (1u << 3));
+    assert(memcmp(displayed, mid_page_displayed, sizeof(displayed)) == 0);
+    oled_task();
+    assert(oled_ready && consecutive_transfer_failures == 0);
+    drain_updates();
+    assert_display_matches_frame();
 
     // Missing OLED: init retries once, then task and TX events perform no I2C.
     bus_fails = true;
@@ -152,13 +177,55 @@ int main(void) {
     oled_task();
     assert(writes == before);
 
-    // Runtime I2C fault disables further traffic.
+    // A single runtime failure preserves the page and retries on the next task.
     bus_fails = false;
     oled_init();
     assert(oled_ready);
-    bus_fails = true;
+    drain_updates();
+    oled_tx_event(0);
+    refresh_status();
+    uint8_t displayed_before[FRAME_SIZE];
+    memcpy(displayed_before, displayed, sizeof(displayed));
+    uint8_t dirty_before = dirty_pages;
+    failures_remaining = 1;
     oled_task();
-    assert(!oled_ready);
+    assert(oled_ready && consecutive_transfer_failures == 1);
+    assert(dirty_pages == dirty_before);
+    assert(page_transfer_active && (dirty_pages & (1u << flush_page)));
+    uint8_t page_before = flush_page;
+    uint8_t col_before = flush_col;
+    assert(memcmp(displayed, displayed_before, sizeof(displayed)) == 0);
+    oled_task();
+    assert(oled_ready && consecutive_transfer_failures == 0);
+    assert(flush_page == page_before && flush_col == col_before + CHUNK_SIZE);
+    drain_updates();
+    assert_display_matches_frame();
+
+    // Two consecutive failures remain recoverable; the following success resets.
+    oled_tx_event(1);
+    refresh_status();
+    failures_remaining = 2;
+    oled_task();
+    oled_task();
+    assert(oled_ready && consecutive_transfer_failures == 2);
+    assert(dirty_pages != 0);
+    oled_task();
+    assert(oled_ready && consecutive_transfer_failures == 0);
+    drain_updates();
+    assert_display_matches_frame();
+
+    // Only three consecutive failures disable OLED, without clearing dirty state.
+    oled_tx_event(2);
+    refresh_status();
+    dirty_before = dirty_pages;
+    failures_remaining = 3;
+    oled_task();
+    assert(oled_ready && consecutive_transfer_failures == 1);
+    oled_task();
+    assert(oled_ready && consecutive_transfer_failures == 2);
+    oled_task();
+    assert(!oled_ready && consecutive_transfer_failures == 3);
+    assert(dirty_pages == dirty_before);
     before = writes;
     oled_task();
     assert(writes == before);
